@@ -591,8 +591,9 @@ async def bet(interaction: discord.Interaction, market_id: int, outcome: app_com
         return
 
     await interaction.response.send_message(
-        f"{interaction.user.mention} bet {eur(amount_cents)} on **{outcome_label(market, outcome)}** "
-        f"in market #{market_id}. Balance: {eur(balance_after)}."
+        f"You bet {eur(amount_cents)} on **{outcome_label(market, outcome)}** "
+        f"in market #{market_id}. Balance: {eur(balance_after)}.",
+        ephemeral=True,
     )
 
 
