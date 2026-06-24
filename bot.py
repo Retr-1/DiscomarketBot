@@ -388,6 +388,50 @@ class Store:
                 "winner_count": len(winning_stakes),
             }
 
+    def unresolve_market(self, guild_id: int, market_id: int, closed_by: int) -> dict[str, int]:
+        with self.connect() as db:
+            market = db.execute(
+                "SELECT status FROM markets WHERE guild_id = ? AND id = ?",
+                (guild_id, market_id),
+            ).fetchone()
+            if not market:
+                raise ValueError("That market does not exist on this server.")
+            if market["status"] != "open":
+                raise ValueError("That market is already closed.")
+
+            rows = db.execute(
+                """
+                SELECT user_id, SUM(amount_cents) AS amount
+                FROM bets
+                WHERE guild_id = ? AND market_id = ?
+                GROUP BY user_id
+                """,
+                (guild_id, market_id),
+            ).fetchall()
+
+            refund_total = 0
+            for row in rows:
+                refund = row["amount"]
+                refund_total += refund
+                db.execute(
+                    "UPDATE wallets SET balance_cents = balance_cents + ? WHERE guild_id = ? AND user_id = ?",
+                    (refund, guild_id, row["user_id"]),
+                )
+
+            db.execute(
+                """
+                UPDATE markets
+                SET status = 'unresolved', winning_outcome = NULL, closed_at = ?, closed_by = ?
+                WHERE guild_id = ? AND id = ?
+                """,
+                (now_iso(), closed_by, guild_id, market_id),
+            )
+
+            return {
+                "refund_total": refund_total,
+                "refunded_user_count": len(rows),
+            }
+
     def row_to_market(self, row: sqlite3.Row) -> Market:
         return Market(
             id=row["id"],
@@ -453,6 +497,7 @@ TUTORIAL_TEXT = (
     "`/markets` - list open markets.\n"
     "`/market market_id` - show one market's totals.\n"
     "`/close_market market_id winning_outcome` - settle a market if you have permission.\n"
+    "`/unresolve_market market_id` - refund all bets and mark a market unresolved.\n"
     "`/settings` - show daily reward and close permissions.\n"
     "`/set_close_permission user enabled` - owner-only permission management.\n\n"
     "**Settlement**\n"
@@ -609,6 +654,28 @@ async def close_market(
         f"Winners: {summary['winner_count']} | Winning stakes: {eur(summary['winning_total'])} | "
         f"Losing pool: {eur(summary['losing_total'])} | Paid profit: {eur(summary['profit_pool'])} | "
         f"Refunded leftover: {eur(summary['leftover_pool'])}"
+    )
+
+
+@bot.tree.command(description="Mark a market unresolved and refund all bets.")
+async def unresolve_market(interaction: discord.Interaction, market_id: int) -> None:
+    guild_id = require_guild(interaction)
+    if not store.can_close_markets(guild_id, interaction.user.id):
+        await send_error(interaction, "You do not have permission to close markets.")
+        return
+
+    try:
+        market_item = store.get_market(guild_id, market_id)
+        if not market_item:
+            raise ValueError("That market does not exist on this server.")
+        summary = store.unresolve_market(guild_id, market_id, interaction.user.id)
+    except ValueError as exc:
+        await send_error(interaction, str(exc))
+        return
+
+    await interaction.response.send_message(
+        f"Market #{market_id} marked unresolved: **{market_item.question}**. "
+        f"Refunded {eur(summary['refund_total'])} to {summary['refunded_user_count']} users."
     )
 
 
