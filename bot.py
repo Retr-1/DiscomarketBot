@@ -248,7 +248,7 @@ class Store:
             if not market:
                 raise ValueError("That market does not exist on this server.")
             if market["status"] != "open":
-                raise ValueError("That market is already closed.")
+                raise ValueError("That market is not accepting new bets.")
 
             wallet = db.execute(
                 "SELECT balance_cents FROM wallets WHERE guild_id = ? AND user_id = ?",
@@ -316,6 +316,28 @@ class Store:
                 )
             )
 
+    def lock_market(self, guild_id: int, market_id: int, locked_by: int) -> None:
+        with self.connect() as db:
+            market = db.execute(
+                "SELECT status FROM markets WHERE guild_id = ? AND id = ?",
+                (guild_id, market_id),
+            ).fetchone()
+            if not market:
+                raise ValueError("That market does not exist on this server.")
+            if market["status"] == "locked":
+                raise ValueError("That market is already locked.")
+            if market["status"] != "open":
+                raise ValueError("That market is already resolved or unresolved.")
+
+            db.execute(
+                """
+                UPDATE markets
+                SET status = 'locked', closed_by = ?
+                WHERE guild_id = ? AND id = ?
+                """,
+                (locked_by, guild_id, market_id),
+            )
+
     def close_market(self, guild_id: int, market_id: int, winning_outcome: int, closed_by: int) -> dict[str, int]:
         losing_outcome = 2 if winning_outcome == 1 else 1
         with self.connect() as db:
@@ -325,8 +347,8 @@ class Store:
             ).fetchone()
             if not market:
                 raise ValueError("That market does not exist on this server.")
-            if market["status"] != "open":
-                raise ValueError("That market is already closed.")
+            if market["status"] not in ("open", "locked"):
+                raise ValueError("That market is already resolved or unresolved.")
 
             rows = db.execute(
                 """
@@ -396,8 +418,8 @@ class Store:
             ).fetchone()
             if not market:
                 raise ValueError("That market does not exist on this server.")
-            if market["status"] != "open":
-                raise ValueError("That market is already closed.")
+            if market["status"] not in ("open", "locked"):
+                raise ValueError("That market is already resolved or unresolved.")
 
             rows = db.execute(
                 """
@@ -496,6 +518,7 @@ TUTORIAL_TEXT = (
     "`/bet market_id outcome amount_eur` - bet on outcome `1` or `2`.\n"
     "`/markets` - list open markets.\n"
     "`/market market_id` - show one market's totals.\n"
+    "`/lock_market market_id` - stop new bets without resolving the market.\n"
     "`/close_market market_id winning_outcome` - settle a market if you have permission.\n"
     "`/unresolve_market market_id` - refund all bets and mark a market unresolved.\n"
     "`/settings` - show daily reward and close permissions.\n"
@@ -627,6 +650,27 @@ async def market(interaction: discord.Interaction, market_id: int) -> None:
         f"Market #{item.id} ({item.status}): **{item.question}**\n"
         f"1. {item.outcome_a}: {eur(total_a)}\n"
         f"2. {item.outcome_b}: {eur(total_b)}"
+    )
+
+
+@bot.tree.command(description="Lock a market so no new bets can be placed.")
+async def lock_market(interaction: discord.Interaction, market_id: int) -> None:
+    guild_id = require_guild(interaction)
+    if not store.can_close_markets(guild_id, interaction.user.id):
+        await send_error(interaction, "You do not have permission to lock markets.")
+        return
+
+    try:
+        market_item = store.get_market(guild_id, market_id)
+        if not market_item:
+            raise ValueError("That market does not exist on this server.")
+        store.lock_market(guild_id, market_id, interaction.user.id)
+    except ValueError as exc:
+        await send_error(interaction, str(exc))
+        return
+
+    await interaction.response.send_message(
+        f"Market #{market_id} locked: **{market_item.question}**. No new bets can be placed."
     )
 
 

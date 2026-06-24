@@ -31,6 +31,7 @@ python bot.py
 - `/bet market_id outcome amount_eur` - bet on outcome `1` or `2`.
 - `/markets` - list open markets in the server.
 - `/market market_id` - show market details.
+- `/lock_market market_id` - stop new bets without resolving the market.
 - `/close_market market_id winning_outcome` - settle a market with winning outcome `1` or `2`.
 - `/unresolve_market market_id` - mark a market unresolved and refund all bets.
 - `/set_close_permission user enabled` - owner-only. Allows or removes one user's ability to close markets. Everyone is disabled by default except the owner.
@@ -38,7 +39,7 @@ python bot.py
 
 ## Settlement Rules
 
-Bets are deducted from wallets immediately. When a market closes:
+Bets are deducted from wallets immediately. Locked markets do not accept new bets, but can still be resolved or marked unresolved later. When a market resolves:
 
 - Winning users receive their original stake back.
 - Winners can profit at most as much as they bet.
