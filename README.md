@@ -8,6 +8,7 @@ A Polymarket-like Discord bot with virtual EUR wallets, daily rewards, two-outco
 2. Copy `.env.example` to `.env` and fill in:
    - `DISCORD_TOKEN`
    - `BOT_OWNER_ID` with your Discord user ID
+   - optional: `DISCORD_GUILD_ID` with your server ID for instant command syncing while testing
 3. Install dependencies:
 
 ```powershell
@@ -22,6 +23,7 @@ python bot.py
 
 ## Commands
 
+- `/tutorial` - show bot commands and market rules.
 - `/claim_daily` - claim the daily 100 EUR reward once per UTC day.
 - `/balance [user]` - show a wallet balance.
 - `/create_market question outcome_a outcome_b` - create a two-outcome market.
@@ -42,6 +44,7 @@ Bets are deducted from wallets immediately. When a market closes:
 - If the losing side cannot cover all winner profit, the losing pool is split proportionally by winner bet size.
 - If the losing side has more than enough to cover capped winner profit, the leftover losing pool is returned proportionally to losing bettors by bet size.
 - Losing bets receive no refund unless there is leftover after winner profit is paid.
+
 
 
 

@@ -16,6 +16,7 @@ TOKEN = os.getenv("DISCORD_TOKEN")
 OWNER_ID = int(os.getenv("BOT_OWNER_ID", "0"))
 DATABASE_PATH = os.getenv("DATABASE_PATH", "discomarket.sqlite3")
 DAILY_REWARD_CENTS = int(Decimal(os.getenv("DAILY_REWARD_EUR", "100")) * 100)
+GUILD_ID = int(os.getenv("DISCORD_GUILD_ID") or "0")
 
 
 def now_iso() -> str:
@@ -241,10 +242,21 @@ class Store:
             if wallet["balance_cents"] < amount_cents:
                 raise ValueError(f"You only have {eur(wallet['balance_cents'])}.")
 
-            db.execute(
-                "UPDATE wallets SET balance_cents = balance_cents - ? WHERE guild_id = ? AND user_id = ?",
-                (amount_cents, guild_id, user_id),
+            cursor = db.execute(
+                """
+                UPDATE wallets
+                SET balance_cents = balance_cents - ?
+                WHERE guild_id = ? AND user_id = ? AND balance_cents >= ?
+                """,
+                (amount_cents, guild_id, user_id, amount_cents),
             )
+            if cursor.rowcount != 1:
+                wallet = db.execute(
+                    "SELECT balance_cents FROM wallets WHERE guild_id = ? AND user_id = ?",
+                    (guild_id, user_id),
+                ).fetchone()
+                raise ValueError(f"You only have {eur(wallet['balance_cents'])}.")
+
             db.execute(
                 """
                 INSERT INTO bets (market_id, guild_id, user_id, outcome, amount_cents, created_at)
@@ -374,7 +386,7 @@ class Store:
 
 
 intents = discord.Intents.default()
-bot = commands.Bot(command_prefix="!", intents=intents)
+bot = commands.Bot(command_prefix="!", intents=intents, help_command=None)
 store = Store(DATABASE_PATH)
 
 
@@ -397,8 +409,51 @@ async def send_error(interaction: discord.Interaction, message: str) -> None:
 
 @bot.event
 async def on_ready() -> None:
-    await bot.tree.sync()
-    print(f"Logged in as {bot.user} and synced slash commands.")
+    if GUILD_ID:
+        guilds = [discord.Object(id=GUILD_ID)]
+    else:
+        guilds = list(bot.guilds)
+
+    if guilds:
+        for guild in guilds:
+            bot.tree.copy_global_to(guild=guild)
+            synced = await bot.tree.sync(guild=guild)
+            names = ", ".join(command.name for command in synced)
+            print(f"Synced {len(synced)} slash commands to guild {guild.id}: {names}")
+    else:
+        synced = await bot.tree.sync()
+        names = ", ".join(command.name for command in synced)
+        print(f"Synced {len(synced)} global slash commands: {names}")
+
+    print(f"Logged in as {bot.user}")
+
+
+TUTORIAL_TEXT = (
+    "**DiscomarketBot commands**\n"
+    "`/claim_daily` - claim your daily wallet reward.\n"
+    "`/balance [user]` - show your balance, or another user's balance.\n"
+    "`/create_market question outcome_a outcome_b` - create a two-outcome market.\n"
+    "`/bet market_id outcome amount_eur` - bet on outcome `1` or `2`.\n"
+    "`/markets` - list open markets.\n"
+    "`/market market_id` - show one market's totals.\n"
+    "`/close_market market_id winning_outcome` - settle a market if you have permission.\n"
+    "`/settings` - show daily reward and close permissions.\n"
+    "`/set_close_permission user enabled` - owner-only permission management.\n\n"
+    "**Settlement**\n"
+    "Winners get their stake back and can profit at most their stake. "
+    "Profit comes from the losing side. If the losing side overpays the capped winner profit, "
+    "leftover money is refunded proportionally to losing bettors."
+)
+
+
+@bot.tree.command(name="tutorial", description="Show bot commands and market rules.")
+async def tutorial(interaction: discord.Interaction) -> None:
+    await interaction.response.send_message(TUTORIAL_TEXT, ephemeral=True)
+
+
+@bot.command(name="tutorial")
+async def tutorial_prefix(ctx: commands.Context) -> None:
+    await ctx.send(TUTORIAL_TEXT)
 
 
 @bot.tree.command(description="Claim your daily wallet reward.")
