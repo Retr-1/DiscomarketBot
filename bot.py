@@ -1,0 +1,563 @@
+import os
+import sqlite3
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+import discord
+from discord import app_commands
+from discord.ext import commands
+from dotenv import load_dotenv
+
+
+load_dotenv()
+
+TOKEN = os.getenv("DISCORD_TOKEN")
+OWNER_ID = int(os.getenv("BOT_OWNER_ID", "0"))
+DATABASE_PATH = os.getenv("DATABASE_PATH", "discomarket.sqlite3")
+DAILY_REWARD_CENTS = int(Decimal(os.getenv("DAILY_REWARD_EUR", "100")) * 100)
+
+
+def now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def today_key() -> str:
+    return datetime.now(timezone.utc).date().isoformat()
+
+
+def parse_eur(value: str) -> int:
+    try:
+        amount = Decimal(value.replace(",", ".")).quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
+    except (InvalidOperation, AttributeError):
+        raise ValueError("Use a valid EUR amount, for example `10` or `10.50`.")
+    if amount <= 0:
+        raise ValueError("Amount must be greater than 0.")
+    return int(amount * 100)
+
+
+def eur(cents: int) -> str:
+    return f"{Decimal(cents) / 100:.2f} EUR"
+
+
+def split_proportionally(total: int, weights: dict[int, int]) -> dict[int, int]:
+    if total <= 0 or not weights:
+        return {user_id: 0 for user_id in weights}
+
+    weight_total = sum(weights.values())
+    payouts: dict[int, int] = {}
+    remainders: list[tuple[int, int]] = []
+
+    allocated = 0
+    for user_id, weight in weights.items():
+        raw = total * weight
+        payout = raw // weight_total
+        payouts[user_id] = payout
+        allocated += payout
+        remainders.append((raw % weight_total, user_id))
+
+    for _, user_id in sorted(remainders, reverse=True)[: total - allocated]:
+        payouts[user_id] += 1
+
+    return payouts
+
+
+@dataclass(frozen=True)
+class Market:
+    id: int
+    guild_id: int
+    creator_id: int
+    question: str
+    outcome_a: str
+    outcome_b: str
+    status: str
+
+
+class Store:
+    def __init__(self, path: str):
+        self.path = path
+        self.init()
+
+    @contextmanager
+    def connect(self):
+        db = sqlite3.connect(self.path)
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA foreign_keys = ON")
+        try:
+            yield db
+            db.commit()
+        except Exception:
+            db.rollback()
+            raise
+        finally:
+            db.close()
+
+    def init(self) -> None:
+        with self.connect() as db:
+            db.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS wallets (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    balance_cents INTEGER NOT NULL DEFAULT 0,
+                    last_claim_date TEXT,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS market_close_permissions (
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    can_close INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+
+                CREATE TABLE IF NOT EXISTS markets (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    creator_id INTEGER NOT NULL,
+                    question TEXT NOT NULL,
+                    outcome_a TEXT NOT NULL,
+                    outcome_b TEXT NOT NULL,
+                    status TEXT NOT NULL DEFAULT 'open',
+                    winning_outcome INTEGER,
+                    created_at TEXT NOT NULL,
+                    closed_at TEXT,
+                    closed_by INTEGER
+                );
+
+                CREATE TABLE IF NOT EXISTS bets (
+                    market_id INTEGER NOT NULL,
+                    guild_id INTEGER NOT NULL,
+                    user_id INTEGER NOT NULL,
+                    outcome INTEGER NOT NULL CHECK(outcome IN (1, 2)),
+                    amount_cents INTEGER NOT NULL CHECK(amount_cents > 0),
+                    created_at TEXT NOT NULL,
+                    FOREIGN KEY (market_id) REFERENCES markets(id)
+                );
+                """
+            )
+
+    def ensure_wallet(self, db: sqlite3.Connection, guild_id: int, user_id: int) -> None:
+        db.execute(
+            "INSERT OR IGNORE INTO wallets (guild_id, user_id, balance_cents) VALUES (?, ?, 0)",
+            (guild_id, user_id),
+        )
+
+    def claim_daily(self, guild_id: int, user_id: int) -> tuple[bool, int, str | None]:
+        claim_date = today_key()
+        with self.connect() as db:
+            self.ensure_wallet(db, guild_id, user_id)
+            wallet = db.execute(
+                "SELECT balance_cents, last_claim_date FROM wallets WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            ).fetchone()
+            if wallet["last_claim_date"] == claim_date:
+                return False, wallet["balance_cents"], claim_date
+
+            balance = wallet["balance_cents"] + DAILY_REWARD_CENTS
+            db.execute(
+                "UPDATE wallets SET balance_cents = ?, last_claim_date = ? WHERE guild_id = ? AND user_id = ?",
+                (balance, claim_date, guild_id, user_id),
+            )
+            return True, balance, claim_date
+
+    def balance(self, guild_id: int, user_id: int) -> int:
+        with self.connect() as db:
+            self.ensure_wallet(db, guild_id, user_id)
+            row = db.execute(
+                "SELECT balance_cents FROM wallets WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            ).fetchone()
+            return row["balance_cents"]
+
+    def create_market(self, guild_id: int, creator_id: int, question: str, outcome_a: str, outcome_b: str) -> int:
+        with self.connect() as db:
+            cursor = db.execute(
+                """
+                INSERT INTO markets (guild_id, creator_id, question, outcome_a, outcome_b, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (guild_id, creator_id, question.strip(), outcome_a.strip(), outcome_b.strip(), now_iso()),
+            )
+            return cursor.lastrowid
+
+    def get_market(self, guild_id: int, market_id: int) -> Market | None:
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT * FROM markets WHERE guild_id = ? AND id = ?",
+                (guild_id, market_id),
+            ).fetchone()
+            return self.row_to_market(row) if row else None
+
+    def list_open_markets(self, guild_id: int, limit: int = 10) -> list[sqlite3.Row]:
+        with self.connect() as db:
+            return list(
+                db.execute(
+                    """
+                    SELECT m.*, COALESCE(SUM(b.amount_cents), 0) AS total_cents
+                    FROM markets m
+                    LEFT JOIN bets b ON b.market_id = m.id
+                    WHERE m.guild_id = ? AND m.status = 'open'
+                    GROUP BY m.id
+                    ORDER BY m.id DESC
+                    LIMIT ?
+                    """,
+                    (guild_id, limit),
+                )
+            )
+
+    def market_totals(self, guild_id: int, market_id: int) -> tuple[int, int]:
+        with self.connect() as db:
+            rows = db.execute(
+                """
+                SELECT outcome, COALESCE(SUM(amount_cents), 0) AS total
+                FROM bets
+                WHERE guild_id = ? AND market_id = ?
+                GROUP BY outcome
+                """,
+                (guild_id, market_id),
+            ).fetchall()
+        totals = {1: 0, 2: 0}
+        for row in rows:
+            totals[row["outcome"]] = row["total"]
+        return totals[1], totals[2]
+
+    def place_bet(self, guild_id: int, user_id: int, market_id: int, outcome: int, amount_cents: int) -> int:
+        with self.connect() as db:
+            self.ensure_wallet(db, guild_id, user_id)
+            market = db.execute(
+                "SELECT status FROM markets WHERE guild_id = ? AND id = ?",
+                (guild_id, market_id),
+            ).fetchone()
+            if not market:
+                raise ValueError("That market does not exist on this server.")
+            if market["status"] != "open":
+                raise ValueError("That market is already closed.")
+
+            wallet = db.execute(
+                "SELECT balance_cents FROM wallets WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            ).fetchone()
+            if wallet["balance_cents"] < amount_cents:
+                raise ValueError(f"You only have {eur(wallet['balance_cents'])}.")
+
+            db.execute(
+                "UPDATE wallets SET balance_cents = balance_cents - ? WHERE guild_id = ? AND user_id = ?",
+                (amount_cents, guild_id, user_id),
+            )
+            db.execute(
+                """
+                INSERT INTO bets (market_id, guild_id, user_id, outcome, amount_cents, created_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (market_id, guild_id, user_id, outcome, amount_cents, now_iso()),
+            )
+            return wallet["balance_cents"] - amount_cents
+
+    def can_close_markets(self, guild_id: int, user_id: int) -> bool:
+        if user_id == OWNER_ID:
+            return True
+        with self.connect() as db:
+            row = db.execute(
+                "SELECT can_close FROM market_close_permissions WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            ).fetchone()
+            return bool(row and row["can_close"])
+
+    def set_close_permission(self, guild_id: int, user_id: int, enabled: bool) -> None:
+        with self.connect() as db:
+            db.execute(
+                """
+                INSERT INTO market_close_permissions (guild_id, user_id, can_close)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET can_close = excluded.can_close
+                """,
+                (guild_id, user_id, 1 if enabled else 0),
+            )
+
+    def list_close_permissions(self, guild_id: int) -> list[sqlite3.Row]:
+        with self.connect() as db:
+            return list(
+                db.execute(
+                    """
+                    SELECT user_id, can_close
+                    FROM market_close_permissions
+                    WHERE guild_id = ? AND can_close = 1
+                    ORDER BY user_id
+                    """,
+                    (guild_id,),
+                )
+            )
+
+    def close_market(self, guild_id: int, market_id: int, winning_outcome: int, closed_by: int) -> dict[str, int]:
+        losing_outcome = 2 if winning_outcome == 1 else 1
+        with self.connect() as db:
+            market = db.execute(
+                "SELECT status FROM markets WHERE guild_id = ? AND id = ?",
+                (guild_id, market_id),
+            ).fetchone()
+            if not market:
+                raise ValueError("That market does not exist on this server.")
+            if market["status"] != "open":
+                raise ValueError("That market is already closed.")
+
+            rows = db.execute(
+                """
+                SELECT user_id, outcome, SUM(amount_cents) AS amount
+                FROM bets
+                WHERE guild_id = ? AND market_id = ?
+                GROUP BY user_id, outcome
+                """,
+                (guild_id, market_id),
+            ).fetchall()
+
+            winning_stakes: dict[int, int] = {}
+            losing_stakes: dict[int, int] = {}
+            losing_total = 0
+            winning_total = 0
+            for row in rows:
+                amount = row["amount"]
+                if row["outcome"] == winning_outcome:
+                    winning_stakes[row["user_id"]] = winning_stakes.get(row["user_id"], 0) + amount
+                    winning_total += amount
+                elif row["outcome"] == losing_outcome:
+                    losing_stakes[row["user_id"]] = losing_stakes.get(row["user_id"], 0) + amount
+                    losing_total += amount
+
+            profit_pool = min(losing_total, winning_total)
+            leftover_pool = losing_total - profit_pool
+            profits = split_proportionally(profit_pool, winning_stakes)
+            refunds = split_proportionally(leftover_pool, losing_stakes)
+
+            for user_id, stake in winning_stakes.items():
+                payout = stake + profits[user_id]
+                db.execute(
+                    "UPDATE wallets SET balance_cents = balance_cents + ? WHERE guild_id = ? AND user_id = ?",
+                    (payout, guild_id, user_id),
+                )
+
+            for user_id, refund in refunds.items():
+                if refund <= 0:
+                    continue
+                db.execute(
+                    "UPDATE wallets SET balance_cents = balance_cents + ? WHERE guild_id = ? AND user_id = ?",
+                    (refund, guild_id, user_id),
+                )
+
+            db.execute(
+                """
+                UPDATE markets
+                SET status = 'closed', winning_outcome = ?, closed_at = ?, closed_by = ?
+                WHERE guild_id = ? AND id = ?
+                """,
+                (winning_outcome, now_iso(), closed_by, guild_id, market_id),
+            )
+
+            return {
+                "winning_total": winning_total,
+                "losing_total": losing_total,
+                "profit_pool": profit_pool,
+                "leftover_pool": leftover_pool,
+                "winner_count": len(winning_stakes),
+            }
+
+    def row_to_market(self, row: sqlite3.Row) -> Market:
+        return Market(
+            id=row["id"],
+            guild_id=row["guild_id"],
+            creator_id=row["creator_id"],
+            question=row["question"],
+            outcome_a=row["outcome_a"],
+            outcome_b=row["outcome_b"],
+            status=row["status"],
+        )
+
+
+intents = discord.Intents.default()
+bot = commands.Bot(command_prefix="!", intents=intents)
+store = Store(DATABASE_PATH)
+
+
+def require_guild(interaction: discord.Interaction) -> int:
+    if interaction.guild_id is None:
+        raise app_commands.AppCommandError("Use this command inside a server.")
+    return interaction.guild_id
+
+
+def outcome_label(market: Market, outcome: int) -> str:
+    return market.outcome_a if outcome == 1 else market.outcome_b
+
+
+async def send_error(interaction: discord.Interaction, message: str) -> None:
+    if interaction.response.is_done():
+        await interaction.followup.send(message, ephemeral=True)
+    else:
+        await interaction.response.send_message(message, ephemeral=True)
+
+
+@bot.event
+async def on_ready() -> None:
+    await bot.tree.sync()
+    print(f"Logged in as {bot.user} and synced slash commands.")
+
+
+@bot.tree.command(description="Claim your daily wallet reward.")
+async def claim_daily(interaction: discord.Interaction) -> None:
+    guild_id = require_guild(interaction)
+    claimed, balance, claim_date = store.claim_daily(guild_id, interaction.user.id)
+    if claimed:
+        await interaction.response.send_message(
+            f"Claimed {eur(DAILY_REWARD_CENTS)}. Your balance is now {eur(balance)}.",
+            ephemeral=True,
+        )
+    else:
+        await interaction.response.send_message(
+            f"You already claimed today's reward ({claim_date} UTC). Balance: {eur(balance)}.",
+            ephemeral=True,
+        )
+
+
+@bot.tree.command(description="Show a wallet balance.")
+async def balance(interaction: discord.Interaction, user: discord.User | None = None) -> None:
+    guild_id = require_guild(interaction)
+    target = user or interaction.user
+    amount = store.balance(guild_id, target.id)
+    await interaction.response.send_message(f"{target.mention} has {eur(amount)}.")
+
+
+@bot.tree.command(description="Create a two-outcome prediction market.")
+async def create_market(
+    interaction: discord.Interaction,
+    question: str,
+    outcome_a: str,
+    outcome_b: str,
+) -> None:
+    guild_id = require_guild(interaction)
+    if len(question.strip()) < 5:
+        await send_error(interaction, "Question is too short.")
+        return
+    if not outcome_a.strip() or not outcome_b.strip() or outcome_a.strip() == outcome_b.strip():
+        await send_error(interaction, "Use two different non-empty outcomes.")
+        return
+
+    market_id = store.create_market(guild_id, interaction.user.id, question, outcome_a, outcome_b)
+    await interaction.response.send_message(
+        f"Market #{market_id} created: **{question}**\n"
+        f"1. {outcome_a}\n"
+        f"2. {outcome_b}"
+    )
+
+
+@bot.tree.command(description="Bet virtual EUR on a market outcome.")
+async def bet(interaction: discord.Interaction, market_id: int, outcome: app_commands.Range[int, 1, 2], amount_eur: str) -> None:
+    guild_id = require_guild(interaction)
+    try:
+        amount_cents = parse_eur(amount_eur)
+        balance_after = store.place_bet(guild_id, interaction.user.id, market_id, outcome, amount_cents)
+        market = store.get_market(guild_id, market_id)
+    except ValueError as exc:
+        await send_error(interaction, str(exc))
+        return
+
+    await interaction.response.send_message(
+        f"{interaction.user.mention} bet {eur(amount_cents)} on **{outcome_label(market, outcome)}** "
+        f"in market #{market_id}. Balance: {eur(balance_after)}."
+    )
+
+
+@bot.tree.command(description="List open markets.")
+async def markets(interaction: discord.Interaction) -> None:
+    guild_id = require_guild(interaction)
+    rows = store.list_open_markets(guild_id)
+    if not rows:
+        await interaction.response.send_message("No open markets yet.")
+        return
+
+    lines = []
+    for row in rows:
+        lines.append(
+            f"#{row['id']} - **{row['question']}**\n"
+            f"1. {row['outcome_a']} | 2. {row['outcome_b']} | Total: {eur(row['total_cents'])}"
+        )
+    await interaction.response.send_message("\n\n".join(lines))
+
+
+@bot.tree.command(description="Show market details.")
+async def market(interaction: discord.Interaction, market_id: int) -> None:
+    guild_id = require_guild(interaction)
+    item = store.get_market(guild_id, market_id)
+    if not item:
+        await send_error(interaction, "That market does not exist on this server.")
+        return
+
+    total_a, total_b = store.market_totals(guild_id, market_id)
+    await interaction.response.send_message(
+        f"Market #{item.id} ({item.status}): **{item.question}**\n"
+        f"1. {item.outcome_a}: {eur(total_a)}\n"
+        f"2. {item.outcome_b}: {eur(total_b)}"
+    )
+
+
+@bot.tree.command(description="Close and settle a market.")
+async def close_market(
+    interaction: discord.Interaction,
+    market_id: int,
+    winning_outcome: app_commands.Range[int, 1, 2],
+) -> None:
+    guild_id = require_guild(interaction)
+    if not store.can_close_markets(guild_id, interaction.user.id):
+        await send_error(interaction, "You do not have permission to close markets.")
+        return
+
+    try:
+        market_item = store.get_market(guild_id, market_id)
+        if not market_item:
+            raise ValueError("That market does not exist on this server.")
+        summary = store.close_market(guild_id, market_id, winning_outcome, interaction.user.id)
+    except ValueError as exc:
+        await send_error(interaction, str(exc))
+        return
+
+    await interaction.response.send_message(
+        f"Market #{market_id} closed. Winning outcome: **{outcome_label(market_item, winning_outcome)}**.\n"
+        f"Winners: {summary['winner_count']} | Winning stakes: {eur(summary['winning_total'])} | "
+        f"Losing pool: {eur(summary['losing_total'])} | Paid profit: {eur(summary['profit_pool'])} | "
+        f"Refunded leftover: {eur(summary['leftover_pool'])}"
+    )
+
+
+@bot.tree.command(description="Owner-only: allow or remove a user's market closing permission.")
+async def set_close_permission(interaction: discord.Interaction, user: discord.User, enabled: bool) -> None:
+    guild_id = require_guild(interaction)
+    if interaction.user.id != OWNER_ID:
+        await send_error(interaction, "Only the bot owner can change close permissions.")
+        return
+
+    store.set_close_permission(guild_id, user.id, enabled)
+    state = "can now close" if enabled else "can no longer close"
+    await interaction.response.send_message(f"{user.mention} {state} markets.", ephemeral=True)
+
+
+@bot.tree.command(description="Show server market settings.")
+async def settings(interaction: discord.Interaction) -> None:
+    guild_id = require_guild(interaction)
+    closers = store.list_close_permissions(guild_id)
+    allowed = ", ".join(f"<@{row['user_id']}>" for row in closers) or "No extra users"
+    await interaction.response.send_message(
+        f"Market closing: owner always allowed; everyone else disabled by default.\n"
+        f"Allowed closers: {allowed}\n"
+        f"Daily reward: {eur(DAILY_REWARD_CENTS)}"
+    )
+
+
+@bot.tree.error
+async def on_app_command_error(interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+    await send_error(interaction, str(error))
+
+
+if __name__ == "__main__":
+    if not TOKEN:
+        raise SystemExit("DISCORD_TOKEN is missing. Copy .env.example to .env and fill it in.")
+    if OWNER_ID == 0:
+        raise SystemExit("BOT_OWNER_ID is missing. Add your Discord user ID to .env.")
+    bot.run(TOKEN)
