@@ -26,6 +26,7 @@ python bot.py
 - `/tutorial` - show bot commands and market rules.
 - `/claim_daily` - claim the daily 100 EUR reward once per UTC day.
 - `/balance [user]` - show a wallet balance.
+- `/leaderboard` - show the top 10 wealthiest users on the server.
 - `/create_market question outcome_a outcome_b` - create a two-outcome market.
 - `/bet market_id outcome amount_eur` - bet on outcome `1` or `2`.
 - `/markets` - list open markets in the server.

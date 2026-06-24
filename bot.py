@@ -171,6 +171,21 @@ class Store:
             ).fetchone()
             return row["balance_cents"]
 
+    def leaderboard(self, guild_id: int, limit: int = 10) -> list[sqlite3.Row]:
+        with self.connect() as db:
+            return list(
+                db.execute(
+                    """
+                    SELECT user_id, balance_cents
+                    FROM wallets
+                    WHERE guild_id = ?
+                    ORDER BY balance_cents DESC, user_id ASC
+                    LIMIT ?
+                    """,
+                    (guild_id, limit),
+                )
+            )
+
     def create_market(self, guild_id: int, creator_id: int, question: str, outcome_a: str, outcome_b: str) -> int:
         with self.connect() as db:
             cursor = db.execute(
@@ -432,6 +447,7 @@ TUTORIAL_TEXT = (
     "**DiscomarketBot commands**\n"
     "`/claim_daily` - claim your daily wallet reward.\n"
     "`/balance [user]` - show your balance, or another user's balance.\n"
+    "`/leaderboard` - show the top 10 wealthiest users on this server.\n"
     "`/create_market question outcome_a outcome_b` - create a two-outcome market.\n"
     "`/bet market_id outcome amount_eur` - bet on outcome `1` or `2`.\n"
     "`/markets` - list open markets.\n"
@@ -478,6 +494,21 @@ async def balance(interaction: discord.Interaction, user: discord.User | None = 
     target = user or interaction.user
     amount = store.balance(guild_id, target.id)
     await interaction.response.send_message(f"{target.mention} has {eur(amount)}.")
+
+
+@bot.tree.command(description="Show the top 10 wealthiest users on this server.")
+async def leaderboard(interaction: discord.Interaction) -> None:
+    guild_id = require_guild(interaction)
+    rows = store.leaderboard(guild_id)
+    if not rows:
+        await interaction.response.send_message("No wallet balances yet. Use `/claim_daily` to get started.")
+        return
+
+    lines = ["**Wealth leaderboard**"]
+    for index, row in enumerate(rows, start=1):
+        lines.append(f"{index}. <@{row['user_id']}> - {eur(row['balance_cents'])}")
+
+    await interaction.response.send_message("\n".join(lines))
 
 
 @bot.tree.command(description="Create a two-outcome prediction market.")
