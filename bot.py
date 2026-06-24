@@ -210,15 +210,41 @@ class Store:
             return list(
                 db.execute(
                     """
-                    SELECT m.*, COALESCE(SUM(b.amount_cents), 0) AS total_cents
+                    SELECT
+                        m.*,
+                        COALESCE(SUM(CASE WHEN b.outcome = 1 THEN b.amount_cents ELSE 0 END), 0) AS outcome_a_cents,
+                        COALESCE(SUM(CASE WHEN b.outcome = 2 THEN b.amount_cents ELSE 0 END), 0) AS outcome_b_cents
                     FROM markets m
                     LEFT JOIN bets b ON b.market_id = m.id
-                    WHERE m.guild_id = ? AND m.status = 'open'
+                    WHERE m.guild_id = ? AND m.status IN ('open', 'locked')
                     GROUP BY m.id
                     ORDER BY m.id DESC
                     LIMIT ?
                     """,
                     (guild_id, limit),
+                )
+            )
+
+    def user_bets(self, guild_id: int, user_id: int) -> list[sqlite3.Row]:
+        with self.connect() as db:
+            return list(
+                db.execute(
+                    """
+                    SELECT
+                        m.id AS market_id,
+                        m.question,
+                        m.outcome_a,
+                        m.outcome_b,
+                        m.status,
+                        b.outcome,
+                        SUM(b.amount_cents) AS amount_cents
+                    FROM bets b
+                    JOIN markets m ON m.id = b.market_id AND m.guild_id = b.guild_id
+                    WHERE b.guild_id = ? AND b.user_id = ?
+                    GROUP BY m.id, b.outcome
+                    ORDER BY m.status = 'open' DESC, m.status = 'locked' DESC, m.id DESC, b.outcome ASC
+                    """,
+                    (guild_id, user_id),
                 )
             )
 
@@ -516,7 +542,8 @@ TUTORIAL_TEXT = (
     "`/leaderboard` - show the top 10 wealthiest users on this server.\n"
     "`/create_market question outcome_a outcome_b` - create a two-outcome market.\n"
     "`/bet market_id outcome amount_eur` - bet on outcome `1` or `2`.\n"
-    "`/markets` - list open markets.\n"
+    "`/bets` - privately show your bets.\n"
+    "`/markets` - list open and locked markets.\n"
     "`/market market_id` - show one market's totals.\n"
     "`/lock_market market_id` - stop new bets without resolving the market.\n"
     "`/close_market market_id winning_outcome` - settle a market if you have permission.\n"
@@ -620,21 +647,46 @@ async def bet(interaction: discord.Interaction, market_id: int, outcome: app_com
     )
 
 
-@bot.tree.command(description="List open markets.")
+@bot.tree.command(description="List open and locked markets.")
 async def markets(interaction: discord.Interaction) -> None:
     guild_id = require_guild(interaction)
     rows = store.list_open_markets(guild_id)
     if not rows:
-        await interaction.response.send_message("No open markets yet.")
+        await interaction.response.send_message("No open or locked markets yet.")
         return
 
     lines = []
     for row in rows:
+        status = "" if row["status"] == "open" else f" [{row['status']}]"
         lines.append(
-            f"#{row['id']} - **{row['question']}**\n"
-            f"1. {row['outcome_a']} | 2. {row['outcome_b']} | Total: {eur(row['total_cents'])}"
+            f"#{row['id']}{status} **{row['question']}** | "
+            f"1: {row['outcome_a']} ({eur(row['outcome_a_cents'])}) | "
+            f"2: {row['outcome_b']} ({eur(row['outcome_b_cents'])})"
         )
-    await interaction.response.send_message("\n\n".join(lines))
+    await interaction.response.send_message("\n".join(lines))
+
+
+@bot.tree.command(description="Show your bets privately.")
+async def bets(interaction: discord.Interaction) -> None:
+    guild_id = require_guild(interaction)
+    rows = store.user_bets(guild_id, interaction.user.id)
+    if not rows:
+        await interaction.response.send_message("You have not placed any bets on this server yet.", ephemeral=True)
+        return
+
+    lines = ["**Your bets**"]
+    for row in rows:
+        outcome_name = row["outcome_a"] if row["outcome"] == 1 else row["outcome_b"]
+        line = (
+            f"#{row['market_id']} [{row['status']}] **{row['question']}** | "
+            f"{row['outcome']}: {outcome_name} - {eur(row['amount_cents'])}"
+        )
+        if sum(len(item) + 1 for item in lines) + len(line) > 1850:
+            lines.append("More bets not shown because Discord message length is limited.")
+            break
+        lines.append(line)
+
+    await interaction.response.send_message("\n".join(lines), ephemeral=True)
 
 
 @bot.tree.command(description="Show market details.")
